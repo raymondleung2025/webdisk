@@ -19,7 +19,7 @@ const SHARE_FILE = path.join(SHARE_DIR, "shares.json");
 const WEB = path.join(ROOT, "web");
 
 const PORT = Number(process.env.PORT || 3000);
-const PASSWORD = process.env.PASSWORD || "123456";
+const PASSWORD = process.env.PASSWORD || "change-me";
 const JWT_SECRET = process.env.JWT_SECRET || "dev-secret-change-me";
 const MAX_FILE_SIZE = Number(process.env.MAX_FILE_SIZE || 10 * 1024 * 1024 * 1024);
 const TOKEN_TTL = 7 * 24 * 60 * 60;
