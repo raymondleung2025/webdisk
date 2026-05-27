@@ -1,0 +1,16 @@
+{
+  "name": "private-webdisk",
+  "version": "1.0.0",
+  "private": true,
+  "description": "私人轻量级 Web 网盘",
+  "scripts": {
+    "start": "node server/index.js",
+    "dev": "node server/index.js"
+  },
+  "optionalDependencies": {
+    "sharp": "^0.33.5"
+  },
+  "engines": {
+    "node": ">=18"
+  }
+}

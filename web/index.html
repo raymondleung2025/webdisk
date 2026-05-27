@@ -1,0 +1,73 @@
+<!doctype html>
+<html lang="zh-CN">
+  <head>
+    <meta charset="UTF-8" />
+    <meta name="viewport" content="width=device-width, initial-scale=1.0" />
+    <title>私人网盘</title>
+    <link rel="stylesheet" href="/styles.css?v=20260527-folderdrop" />
+  </head>
+  <body>
+    <div id="app">
+      <section id="loginView" class="login">
+        <form id="loginForm" class="login-panel">
+          <h1>私人网盘</h1>
+          <input id="passwordInput" type="password" autocomplete="current-password" placeholder="输入访问密码" />
+          <label class="remember-row">
+            <input id="rememberPassword" type="checkbox" />
+            <span>保存密码</span>
+          </label>
+          <button type="submit">登录</button>
+          <p id="loginError"></p>
+        </form>
+      </section>
+
+      <section id="diskView" class="shell hidden">
+        <header class="topbar">
+          <div>
+            <strong>私人网盘</strong>
+            <nav id="breadcrumb"></nav>
+          </div>
+          <button id="logoutBtn" class="ghost">退出</button>
+        </header>
+
+        <main class="workspace">
+          <aside class="panel upload-panel">
+            <label class="upload-drop">
+              <input id="fileInput" type="file" multiple />
+              <span>选择文件，或拖拽文件/文件夹上传</span>
+            </label>
+            <button id="newFolderBtn" class="secondary">新建文件夹</button>
+            <div id="uploadQueue" class="queue"></div>
+          </aside>
+
+          <section class="panel file-panel">
+            <div class="toolbar">
+              <button id="backBtn" class="icon-btn" title="返回上级">←</button>
+              <button id="refreshBtn" class="icon-btn" title="刷新">↻</button>
+              <span id="pathText"></span>
+            </div>
+            <div id="fileList" class="file-list"></div>
+          </section>
+        </main>
+      </section>
+
+      <section id="shareView" class="share hidden">
+        <div class="share-panel">
+          <h1 id="shareTitle">分享文件</h1>
+          <div id="sharePasswordBox" class="share-password hidden">
+            <input id="sharePasswordInput" type="password" placeholder="输入分享密码" />
+            <button id="sharePasswordBtn">打开</button>
+          </div>
+          <div id="shareInfo"></div>
+        </div>
+      </section>
+    </div>
+
+    <dialog id="previewDialog">
+      <button id="closePreview" class="dialog-close">×</button>
+      <div id="previewBody"></div>
+    </dialog>
+
+    <script src="/app.js?v=20260527-sharecopy"></script>
+  </body>
+</html>
