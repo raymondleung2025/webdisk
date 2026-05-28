@@ -65,6 +65,10 @@ input {
   box-shadow: 0 18px 60px rgba(38, 54, 77, 0.12);
 }
 
+.share-panel {
+  width: min(760px, 100%);
+}
+
 .login-panel h1,
 .share-panel h1 {
   margin: 0 0 22px;
@@ -351,6 +355,18 @@ input {
 
 #shareInfo {
   margin-top: 18px;
+}
+
+#shareInfo img,
+#shareInfo video {
+  display: block;
+  width: 100%;
+  max-width: 100%;
+  max-height: min(68vh, 720px);
+  margin-top: 14px;
+  border-radius: 8px;
+  object-fit: contain;
+  background: #f5f7fb;
 }
 
 .share-download {

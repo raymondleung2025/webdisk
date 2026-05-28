@@ -1,4 +1,7 @@
-const CHUNK_SIZE = 5 * 1024 * 1024;
+const DEFAULT_CHUNK_SIZE = 5 * 1024 * 1024;
+const IOS_CHUNK_SIZE = 1024 * 1024;
+const CHUNK_TIMEOUT = 45000;
+const CHUNK_RETRIES = 3;
 const tokenKey = "webdisk_token";
 const savedPasswordKey = "webdisk_saved_password";
 const state = {
@@ -22,6 +25,55 @@ function api(path, options = {}) {
     if (!res.ok) throw data;
     return data;
   });
+}
+
+function isIOS() {
+  return /iPad|iPhone|iPod/.test(navigator.userAgent) || (navigator.platform === "MacIntel" && navigator.maxTouchPoints > 1);
+}
+
+function chunkSizeFor() {
+  return isIOS() ? IOS_CHUNK_SIZE : DEFAULT_CHUNK_SIZE;
+}
+
+function uploadChunk(hash, index, chunk, onProgress) {
+  return new Promise((resolve, reject) => {
+    const xhr = new XMLHttpRequest();
+    xhr.open("POST", `/api/upload/chunk?hash=${encodeURIComponent(hash)}&index=${index}`);
+    xhr.timeout = CHUNK_TIMEOUT;
+    if (state.token) xhr.setRequestHeader("Authorization", `Bearer ${state.token}`);
+    xhr.upload.onprogress = event => {
+      if (event.lengthComputable && onProgress) onProgress(event.loaded / event.total);
+    };
+    xhr.onload = () => {
+      if (xhr.status >= 200 && xhr.status < 300) {
+        resolve();
+        return;
+      }
+      let message = `分片上传失败 (${xhr.status})`;
+      try {
+        message = JSON.parse(xhr.responseText).error || message;
+      } catch {}
+      reject(new Error(message));
+    };
+    xhr.onerror = () => reject(new Error("网络异常，分片上传失败"));
+    xhr.ontimeout = () => reject(new Error("网络超时，分片上传失败"));
+    xhr.send(chunk);
+  });
+}
+
+async function uploadChunkWithRetry(hash, index, chunk, onProgress, note) {
+  let lastError = null;
+  for (let attempt = 1; attempt <= CHUNK_RETRIES; attempt += 1) {
+    try {
+      if (attempt > 1) note.textContent = `分片 ${index + 1} 重试 ${attempt - 1}/${CHUNK_RETRIES - 1}`;
+      await uploadChunk(hash, index, chunk, onProgress);
+      return;
+    } catch (error) {
+      lastError = error;
+      await new Promise(resolve => setTimeout(resolve, 800 * attempt));
+    }
+  }
+  throw lastError || new Error("分片上传失败");
 }
 
 function formatSize(size) {
@@ -71,6 +123,18 @@ function cleanRelativePath(value = "") {
 
 function uploadEntry(file, relativePath = "") {
   return { file, relativePath: cleanRelativePath(relativePath || file.webkitRelativePath || file.name) };
+}
+
+function pastedFileName(file, index) {
+  if (file.name && file.name !== "image.png") return file.name;
+  const stamp = new Date().toISOString().replace(/[-:]/g, "").replace(/\..+/, "").replace("T", "-");
+  const ext = file.type === "image/jpeg" ? "jpg" : file.type === "image/webp" ? "webp" : file.type === "image/gif" ? "gif" : "png";
+  return `paste-${stamp}${index ? `-${index + 1}` : ""}.${ext}`;
+}
+
+function fileWithName(file, name) {
+  if (file.name === name) return file;
+  return new File([file], name, { type: file.type, lastModified: file.lastModified || Date.now() });
 }
 
 function show(view) {
@@ -219,6 +283,20 @@ function previewFile(file) {
   $("#previewDialog").showModal();
 }
 
+function stopPreviewMedia() {
+  $("#previewBody").querySelectorAll("video, audio").forEach(media => {
+    media.pause();
+    media.removeAttribute("src");
+    media.load();
+  });
+  $("#previewBody").innerHTML = "";
+}
+
+function closePreview() {
+  stopPreviewMedia();
+  if ($("#previewDialog").open) $("#previewDialog").close();
+}
+
 async function createShare(file) {
   const password = prompt("分享密码，可留空");
   if (password === null) return;
@@ -239,8 +317,9 @@ async function renameFile(file) {
 }
 
 async function deleteFile(file) {
-  if (!confirm(`确认删除「${file.name}」？`)) return;
-  await api(`/api/file/${encodeURIComponent(file.id)}`, { method: "DELETE" });
+  const password = prompt(`请输入访问密码以删除「${file.name}」`);
+  if (password === null) return;
+  await api(`/api/file/${encodeURIComponent(file.id)}`, { method: "DELETE", body: { password } });
   await loadFiles();
 }
 
@@ -269,16 +348,20 @@ async function uploadFile(entry) {
   const bar = item.querySelector("span");
   const note = item.querySelector("small");
   const hash = uploadId(file);
-  const total = Math.ceil(file.size / CHUNK_SIZE);
+  const chunkSize = chunkSizeFor(file);
+  const total = Math.ceil(file.size / chunkSize);
   if (total === 0) throw new Error("暂不支持上传空文件");
   const status = await api(`/api/upload/status?hash=${encodeURIComponent(hash)}`);
   const uploaded = new Set(status.uploaded || []);
   for (let index = 0; index < total; index += 1) {
+    const completedBeforeChunk = index / total;
     if (!uploaded.has(index)) {
-      const start = index * CHUNK_SIZE;
-      const chunk = file.slice(start, Math.min(file.size, start + CHUNK_SIZE));
+      const start = index * chunkSize;
+      const chunk = file.slice(start, Math.min(file.size, start + chunkSize));
       note.textContent = `上传分片 ${index + 1}/${total}`;
-      await api(`/api/upload/chunk?hash=${encodeURIComponent(hash)}&index=${index}`, { method: "POST", body: chunk });
+      await uploadChunkWithRetry(hash, index, chunk, ratio => {
+        bar.style.width = `${Math.round((completedBeforeChunk + ratio / total) * 100)}%`;
+      }, note);
     }
     bar.style.width = `${Math.round(((index + 1) / total) * 100)}%`;
   }
@@ -407,6 +490,16 @@ $("#fileInput").addEventListener("change", event => {
   uploadFiles(files);
 });
 
+document.addEventListener("paste", event => {
+  if ($("#diskView").classList.contains("hidden")) return;
+  const target = event.target;
+  if (target && ["INPUT", "TEXTAREA"].includes(target.tagName)) return;
+  const files = [...(event.clipboardData?.files || [])];
+  if (!files.length) return;
+  event.preventDefault();
+  uploadFiles(files.map((file, index) => uploadEntry(fileWithName(file, pastedFileName(file, index)))));
+});
+
 const uploadDrop = $(".upload-drop");
 ["dragenter", "dragover"].forEach(type => {
   uploadDrop.addEventListener(type, event => {
@@ -430,7 +523,12 @@ uploadDrop.addEventListener("drop", async event => {
 ["dragover", "drop"].forEach(type => {
   document.addEventListener(type, event => event.preventDefault());
 });
-$("#closePreview").addEventListener("click", () => $("#previewDialog").close());
+$("#closePreview").addEventListener("click", closePreview);
+$("#previewDialog").addEventListener("cancel", event => {
+  event.preventDefault();
+  closePreview();
+});
+$("#previewDialog").addEventListener("close", stopPreviewMedia);
 $("#sharePasswordBtn").addEventListener("click", () => {
   state.sharePassword = $("#sharePasswordInput").value;
   loadShare(currentShareId()).catch(handleShareError);

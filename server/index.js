@@ -321,6 +321,8 @@ async function handleApi(req, res, url) {
   }
 
   if (req.method === "DELETE" && pathname.startsWith("/api/file/")) {
+    const body = await readJson(req).catch(() => ({}));
+    if (body.password !== PASSWORD) return json(res, 403, { error: "删除密码错误" });
     const rel = relFromId(decodeURIComponent(pathname.slice("/api/file/".length)));
     await fsp.rm(safePath(FILES, rel), { recursive: true, force: true });
     return json(res, 200, { ok: true });
