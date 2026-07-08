@@ -3,6 +3,9 @@ const fs = require("fs");
 const fsp = require("fs/promises");
 const path = require("path");
 const crypto = require("crypto");
+const zlib = require("zlib");
+const { Transform } = require("stream");
+const { pipeline } = require("stream/promises");
 const { URL } = require("url");
 let sharp = null;
 try {
@@ -10,11 +13,12 @@ try {
 } catch {}
 
 const ROOT = path.resolve(__dirname, "..");
-const DATA = path.join(ROOT, "data");
-const FILES = path.join(DATA, "files");
-const CHUNKS = path.join(DATA, "chunks");
-const THUMBS = path.join(DATA, "thumbs");
-const SHARE_DIR = path.join(DATA, "share");
+const DATA = path.resolve(process.env.DATA_DIR || path.join(ROOT, "data"));
+const FILES = path.resolve(process.env.FILES_DIR || path.join(DATA, "files"));
+const CHUNKS = path.resolve(process.env.CHUNKS_DIR || path.join(DATA, "chunks"));
+const THUMBS = path.resolve(process.env.THUMBS_DIR || path.join(DATA, "thumbs"));
+const TEMP = path.resolve(process.env.TEMP_DIR || path.join(DATA, "temp"));
+const SHARE_DIR = path.resolve(process.env.SHARE_DIR || path.join(DATA, "share"));
 const SHARE_FILE = path.join(SHARE_DIR, "shares.json");
 const WEB = path.join(ROOT, "web");
 
@@ -160,12 +164,177 @@ function isVideo(name) {
 }
 
 async function ensureDirs() {
-  await Promise.all([FILES, CHUNKS, THUMBS, SHARE_DIR].map(dir => fsp.mkdir(dir, { recursive: true })));
+  await Promise.all([FILES, CHUNKS, THUMBS, TEMP, SHARE_DIR].map(dir => fsp.mkdir(dir, { recursive: true })));
   try {
     await fsp.access(SHARE_FILE);
   } catch {
     await fsp.writeFile(SHARE_FILE, "[]");
   }
+}
+
+const CRC_TABLE = Array.from({ length: 256 }, (_, index) => {
+  let value = index;
+  for (let bit = 0; bit < 8; bit += 1) value = value & 1 ? 0xedb88320 ^ (value >>> 1) : value >>> 1;
+  return value >>> 0;
+});
+
+function crc32Update(crc, chunk) {
+  let value = crc ^ -1;
+  for (let i = 0; i < chunk.length; i += 1) value = CRC_TABLE[(value ^ chunk[i]) & 0xff] ^ (value >>> 8);
+  return (value ^ -1) >>> 0;
+}
+
+function dosTime(date = new Date()) {
+  return ((date.getHours() << 11) | (date.getMinutes() << 5) | Math.floor(date.getSeconds() / 2)) & 0xffff;
+}
+
+function dosDate(date = new Date()) {
+  return (((date.getFullYear() - 1980) << 9) | ((date.getMonth() + 1) << 5) | date.getDate()) & 0xffff;
+}
+
+async function fileCrcAndSize(fullPath) {
+  let crc = 0;
+  let size = 0;
+  for await (const chunk of fs.createReadStream(fullPath)) {
+    crc = crc32Update(crc, chunk);
+    size += chunk.length;
+  }
+  return { crc, size };
+}
+
+function writeBuffer(stream, buffer) {
+  return new Promise(resolve => {
+    if (stream.write(buffer)) resolve();
+    else stream.once("drain", resolve);
+  });
+}
+
+async function collectZipEntries(rel, zipName) {
+  const full = safePath(FILES, rel);
+  const stat = await fsp.stat(full);
+  if (stat.isFile()) return [{ rel, full, zipName, stat, dir: false }];
+
+  const entries = [{ rel, full, zipName: `${zipName.replace(/\/+$/, "")}/`, stat, dir: true }];
+  const children = (await fsp.readdir(full, { withFileTypes: true })).filter(entry => entry.name !== ".gitkeep");
+  for (const child of children) {
+    const childRel = safeRel(path.posix.join(rel, child.name));
+    const childZipName = `${zipName.replace(/\/+$/, "")}/${child.name}`;
+    entries.push(...await collectZipEntries(childRel, childZipName));
+  }
+  return entries;
+}
+
+function zipLocalHeader(name, entry, crc = 0, size = 0, method = 0, useDescriptor = false) {
+  const nameBuffer = Buffer.from(name, "utf8");
+  const buffer = Buffer.alloc(30 + nameBuffer.length);
+  buffer.writeUInt32LE(0x04034b50, 0);
+  buffer.writeUInt16LE(20, 4);
+  buffer.writeUInt16LE((useDescriptor ? 0x08 : 0) | 0x0800, 6);
+  buffer.writeUInt16LE(method, 8);
+  buffer.writeUInt16LE(dosTime(entry.stat.mtime), 10);
+  buffer.writeUInt16LE(dosDate(entry.stat.mtime), 12);
+  buffer.writeUInt32LE(useDescriptor ? 0 : crc, 14);
+  buffer.writeUInt32LE(useDescriptor ? 0 : size, 18);
+  buffer.writeUInt32LE(useDescriptor ? 0 : size, 22);
+  buffer.writeUInt16LE(nameBuffer.length, 26);
+  buffer.writeUInt16LE(0, 28);
+  nameBuffer.copy(buffer, 30);
+  return buffer;
+}
+
+function zipCentralHeader(record) {
+  const nameBuffer = Buffer.from(record.name, "utf8");
+  const buffer = Buffer.alloc(46 + nameBuffer.length);
+  buffer.writeUInt32LE(0x02014b50, 0);
+  buffer.writeUInt16LE(20, 4);
+  buffer.writeUInt16LE(20, 6);
+  buffer.writeUInt16LE((record.useDescriptor ? 0x08 : 0) | 0x0800, 8);
+  buffer.writeUInt16LE(record.method, 10);
+  buffer.writeUInt16LE(dosTime(record.mtime), 12);
+  buffer.writeUInt16LE(dosDate(record.mtime), 14);
+  buffer.writeUInt32LE(record.crc, 16);
+  buffer.writeUInt32LE(record.compressedSize, 20);
+  buffer.writeUInt32LE(record.size, 24);
+  buffer.writeUInt16LE(nameBuffer.length, 28);
+  buffer.writeUInt16LE(0, 30);
+  buffer.writeUInt16LE(0, 32);
+  buffer.writeUInt16LE(0, 34);
+  buffer.writeUInt16LE(0, 36);
+  buffer.writeUInt32LE(record.dir ? 0x10 : 0, 38);
+  buffer.writeUInt32LE(record.offset, 42);
+  nameBuffer.copy(buffer, 46);
+  return buffer;
+}
+
+function zipEnd(count, centralSize, centralOffset) {
+  const buffer = Buffer.alloc(22);
+  buffer.writeUInt32LE(0x06054b50, 0);
+  buffer.writeUInt16LE(0, 4);
+  buffer.writeUInt16LE(0, 6);
+  buffer.writeUInt16LE(count, 8);
+  buffer.writeUInt16LE(count, 10);
+  buffer.writeUInt32LE(centralSize, 12);
+  buffer.writeUInt32LE(centralOffset, 16);
+  buffer.writeUInt16LE(0, 20);
+  return buffer;
+}
+
+async function createZip(rel) {
+  const safe = safeRel(rel);
+  const full = safePath(FILES, safe);
+  const stat = await fsp.stat(full);
+  if (!stat.isDirectory()) throw Object.assign(new Error("只能打包文件夹"), { status: 400 });
+
+  const baseName = path.basename(safe) || "files";
+  const zipFile = path.join(TEMP, `${crypto.randomBytes(8).toString("hex")}-${baseName}.zip`);
+  const out = fs.createWriteStream(zipFile);
+  const records = [];
+  let offset = 0;
+
+  const entries = await collectZipEntries(safe, baseName);
+  for (const entry of entries) {
+    const name = entry.zipName.replace(/\\/g, "/");
+    const localOffset = offset;
+    if (entry.dir) {
+      const header = zipLocalHeader(name, entry, 0, 0, 0, false);
+      await writeBuffer(out, header);
+      offset += header.length;
+      records.push({ name, crc: 0, size: 0, compressedSize: 0, method: 0, offset: localOffset, mtime: entry.stat.mtime, dir: true, useDescriptor: false });
+      continue;
+    }
+
+    const { crc, size } = await fileCrcAndSize(entry.full);
+    const header = zipLocalHeader(name, entry, crc, size, 8, true);
+    await writeBuffer(out, header);
+    offset += header.length;
+    let compressedSize = 0;
+    const counter = new Transform({
+      transform(chunk, encoding, callback) {
+        compressedSize += chunk.length;
+        callback(null, chunk);
+      }
+    });
+    await pipeline(fs.createReadStream(entry.full), zlib.createDeflateRaw({ level: 6 }), counter, out, { end: false });
+    offset += compressedSize;
+    const descriptor = Buffer.alloc(16);
+    descriptor.writeUInt32LE(0x08074b50, 0);
+    descriptor.writeUInt32LE(crc, 4);
+    descriptor.writeUInt32LE(compressedSize, 8);
+    descriptor.writeUInt32LE(size, 12);
+    await writeBuffer(out, descriptor);
+    offset += descriptor.length;
+    records.push({ name, crc, size, compressedSize, method: 8, offset: localOffset, mtime: entry.stat.mtime, dir: false, useDescriptor: true });
+  }
+
+  const centralOffset = offset;
+  for (const record of records) {
+    const header = zipCentralHeader(record);
+    await writeBuffer(out, header);
+    offset += header.length;
+  }
+  await writeBuffer(out, zipEnd(records.length, offset - centralOffset, centralOffset));
+  await new Promise(resolve => out.end(resolve));
+  return { zipFile, name: `${baseName}.zip` };
 }
 
 async function loadShares() {
@@ -331,6 +500,15 @@ async function handleApi(req, res, url) {
   if (req.method === "GET" && pathname.startsWith("/api/download/")) {
     const rel = relFromId(decodeURIComponent(pathname.slice("/api/download/".length)));
     return streamFile(req, res, safePath(FILES, rel), path.basename(rel), url.searchParams.get("download") === "1");
+  }
+
+  if (req.method === "GET" && pathname.startsWith("/api/download-zip/")) {
+    const rel = relFromId(decodeURIComponent(pathname.slice("/api/download-zip/".length)));
+    const { zipFile, name } = await createZip(rel);
+    const cleanup = () => fsp.rm(zipFile, { force: true }).catch(() => {});
+    res.on("finish", cleanup);
+    res.on("close", cleanup);
+    return streamFile(req, res, zipFile, name, true);
   }
 
   if (req.method === "GET" && pathname.startsWith("/api/thumb/")) {

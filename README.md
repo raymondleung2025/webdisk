@@ -25,6 +25,17 @@ PORT=3000
 node server/index.js
 ```
 
+可选数据目录环境变量：
+
+```bash
+DATA_DIR=/storage/data
+FILES_DIR=/storage/files
+CHUNKS_DIR=/storage/data/chunks
+THUMBS_DIR=/storage/data/thumbs
+TEMP_DIR=/storage/data/temp
+SHARE_DIR=/storage/data/share
+```
+
 可选安装缩略图能力：
 
 ```bash

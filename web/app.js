@@ -219,6 +219,8 @@ function renderFiles(files) {
       actions.append(button("下载", () => downloadFile(file)));
       if (file.image || file.video) actions.append(button("预览", () => previewFile(file)));
       actions.append(button("分享", () => createShare(file)));
+    } else {
+      actions.append(button("打包下载", () => downloadFolderZip(file)));
     }
     actions.append(button("重命名", () => renameFile(file)));
     actions.append(button("删除", () => deleteFile(file), "danger"));
@@ -273,6 +275,10 @@ function openItem(file) {
 
 function downloadFile(file) {
   location.href = `/api/download/${encodeURIComponent(file.id)}?download=1`;
+}
+
+function downloadFolderZip(file) {
+  location.href = `/api/download-zip/${encodeURIComponent(file.id)}`;
 }
 
 function previewFile(file) {
